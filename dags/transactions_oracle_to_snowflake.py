@@ -6,16 +6,18 @@ Daily at 03:00 London time, processes **yesterday's** transactions.
 | Task | Does | Writes |
 |---|---|---|
 | `ora_extract` | Pull the day from Oracle `POV_TRANSACTIONS` | S3 staging file |
-| `s3_land` | Add the day to Iceberg | `landing.transactions` |
-| `t1_dedupe` | Drop double-recorded transactions | `landing.txn_deduped` |
-| `t2_mask_pii` | Mask account numbers, hide names | `landing.txn_masked` |
-| `t3_fx_to_gbp` | Convert amounts to GBP | `landing.txn_gbp` |
-| `t4_enrich_customer` | Add segment and home branch | `landing.txn_enriched` |
-| `t5_flag_large_txn` | Flag `amount_gbp > 10,000` | `landing.txn_curated` |
-| `sf_load` | Load the day into Snowflake | `POV_TRANSACTIONS` |
+| `s3_land` | Add the day to Iceberg, hand a copy to Databricks | `landing.transactions`, Databricks volume |
+| `t1_dedupe` | Drop double-recorded transactions | Databricks `barclays_pov.txn_deduped` |
+| `t2_mask_pii` | Mask account numbers, hide names | Databricks `barclays_pov.txn_masked` |
+| `t3_fx_to_gbp` | Convert amounts to GBP | Databricks `barclays_pov.txn_gbp` |
+| `t4_enrich_customer` | Add segment and home branch | Databricks `barclays_pov.txn_enriched` |
+| `t5_flag_large_txn` | Flag `amount_gbp > 10,000`, export the result | Databricks `barclays_pov.txn_curated` |
+| `sf_load` | Bring the result back to Iceberg, load Snowflake | `landing.txn_curated`, `POV_TRANSACTIONS` |
 | `recon_counts` | Oracle vs Snowflake counts, fail on mismatch | |
 
-Databricks is compute only: each job reads one Iceberg table and writes the next.
+Iceberg in S3 holds the raw input and the final output. Databricks does the transformations
+inside its own storage (serverless jobs, no access to S3 needed); Airflow moves the day in
+and out through a Unity Catalog volume, using only the `databricks_default` token.
 Every step replaces just one day, so reruns never create duplicates.
 Setup: `setup/SETUP_GUIDE_WF2.md`.
 """
@@ -39,6 +41,9 @@ ICEBERG_LANDING_TABLE = "landing.transactions"
 ICEBERG_CURATED_TABLE = "landing.txn_curated"
 SNOWFLAKE_STAGING_TABLE = "SANDBOX.VANSHTULI.POV_TRANSACTIONS_STG"
 SNOWFLAKE_TARGET_TABLE = "SANDBOX.VANSHTULI.POV_TRANSACTIONS"
+# Unity Catalog volume used to hand the day to Databricks and get the result back
+# (setup/databricks/00_setup.sql). The notebooks use the same paths.
+DATABRICKS_HANDOFF = "/Volumes/workspace/barclays_pov/handoff"
 
 # ora_extract picks the day once; every later task reads it from there.
 BOOKING_DATE = "{{ ti.xcom_pull(task_ids='ora_extract')['booking_date'] }}"
@@ -78,29 +83,38 @@ def get_iceberg_table(name: str):
     return catalog.load_table(name)
 
 
-class DatabricksRunNowWithAwsCreds(DatabricksRunNowOperator):
-    """Run a Databricks job and pass it short-lived AWS credentials from aws_default.
+def databricks_file(path: str, data: bytes | None = None) -> bytes | None:
+    """Upload (data given) or download a file in a Databricks volume via the Files API."""
+    from urllib.parse import quote
 
-    The jobs run on serverless compute, which has no AWS access of its own. The
-    credentials are added at run time, so they never appear in Airflow's rendered templates.
-    """
+    import requests
+    from airflow.providers.databricks.hooks.databricks import DatabricksHook
 
-    def execute(self, context):
-        from airflow.providers.amazon.aws.hooks.base_aws import AwsBaseHook
+    conn = DatabricksHook(databricks_conn_id=DATABRICKS_CONN_ID).databricks_conn
+    host = conn.host if conn.host.startswith("http") else f"https://{conn.host}"
+    token = conn.password or conn.extra_dejson.get("token")
+    headers = {"Authorization": f"Bearer {token}"}
+    api = f"{host.rstrip('/')}/api/2.0/fs"
 
-        creds = AwsBaseHook(aws_conn_id=AWS_CONN_ID, client_type="sts").get_credentials()
-        self.job_parameters = {
-            **self.job_parameters,
-            "aws_access_key_id": creds.access_key,
-            "aws_secret_access_key": creds.secret_key,
-            "aws_session_token": creds.token or "",
-        }
-        return super().execute(context)
+    if data is None:
+        resp = requests.get(f"{api}/files{quote(path)}", headers=headers, timeout=120)
+        resp.raise_for_status()
+        return resp.content
+    folder = path.rsplit("/", 1)[0]
+    requests.put(f"{api}/directories{quote(folder)}", headers=headers, timeout=60).raise_for_status()
+    resp = requests.put(
+        f"{api}/files{quote(path)}?overwrite=true",
+        headers={**headers, "Content-Type": "application/octet-stream"},
+        data=data,
+        timeout=120,
+    )
+    resp.raise_for_status()
+    return None
 
 
 def databricks_step(task_id: str) -> DatabricksRunNowOperator:
     """Run the Databricks job `wf2_<task_id>` for the booking date."""
-    return DatabricksRunNowWithAwsCreds(
+    return DatabricksRunNowOperator(
         task_id=task_id,
         databricks_conn_id=DATABRICKS_CONN_ID,
         job_name=f"wf2_{task_id}",
@@ -169,21 +183,45 @@ def transactions_oracle_to_snowflake():
         # Replace just this day, so a rerun never duplicates it.
         table = get_iceberg_table(ICEBERG_LANDING_TABLE)
         day = EqualTo("booking_date", extract["booking_date"])
+        data = pa.Table.from_pylist(records, schema=table.schema().as_arrow())
         if records:
-            table.overwrite(pa.Table.from_pylist(records, schema=table.schema().as_arrow()), overwrite_filter=day)
+            table.overwrite(data, overwrite_filter=day)
         else:
             table.delete(delete_filter=day)
         print(f"Landed {len(records)} rows in {ICEBERG_LANDING_TABLE}")
 
+        # Hand the same day to Databricks: one Parquet file in its volume, read by t1_dedupe.
+        buffer = io.BytesIO()
+        pq.write_table(data, buffer)
+        path = f"{DATABRICKS_HANDOFF}/transactions/{extract['booking_date']}.parquet"
+        databricks_file(path, buffer.getvalue())
+        print(f"Uploaded the day to Databricks: {path}")
+
     @task
     def sf_load(ti) -> None:
+        import io
+
+        import pyarrow.parquet as pq
         from airflow.providers.snowflake.hooks.snowflake import SnowflakeHook
         from pyiceberg.expressions import EqualTo
         from snowflake.connector.pandas_tools import write_pandas
 
         booking_date = ti.xcom_pull(task_ids="ora_extract")["booking_date"]
 
-        df = get_iceberg_table(ICEBERG_CURATED_TABLE).scan(row_filter=EqualTo("booking_date", booking_date)).to_pandas()
+        # 1. Bring t5's result back from Databricks and store it in Iceberg (replacing the day).
+        exported = pq.read_table(io.BytesIO(databricks_file(f"{DATABRICKS_HANDOFF}/curated/{booking_date}.parquet")))
+        curated = get_iceberg_table(ICEBERG_CURATED_TABLE)
+        schema = curated.schema().as_arrow()
+        data = exported.select(schema.names).cast(schema)
+        day = EqualTo("booking_date", booking_date)
+        if data.num_rows:
+            curated.overwrite(data, overwrite_filter=day)
+        else:
+            curated.delete(delete_filter=day)
+        print(f"Stored {data.num_rows} rows in {ICEBERG_CURATED_TABLE}")
+
+        # 2. Load the same rows into Snowflake.
+        df = data.to_pandas()
         df.columns = df.columns.str.upper()
         df = df[SNOWFLAKE_COLUMNS]
 
