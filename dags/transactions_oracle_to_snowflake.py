@@ -12,8 +12,10 @@ Daily at 03:00 London time, processes **yesterday's** transactions.
 | `t3_fx_to_gbp` | Convert amounts to GBP | Databricks `barclays_pov.txn_gbp` |
 | `t4_enrich_customer` | Add segment and home branch | Databricks `barclays_pov.txn_enriched` |
 | `t5_flag_large_txn` | Flag `amount_gbp > 10,000`, export the result | Databricks `barclays_pov.txn_curated` |
-| `sf_load` | Bring the result back to Iceberg, load Snowflake | `landing.txn_curated`, `POV_TRANSACTIONS` |
-| `recon_counts` | Oracle vs Snowflake counts, fail on mismatch | |
+| `sf_stage` | Bring the result back to Iceberg, bulk-load Snowflake staging | `landing.txn_curated`, `POV_TRANSACTIONS_STG` |
+| `sf_load` | Swap the day into the target (DELETE + INSERT, one transaction) | `POV_TRANSACTIONS` |
+| `ora_count` | Count the day's rows / distinct transactions in Oracle | |
+| `recon_counts` | Check Snowflake matches Oracle's distinct count, fail on mismatch | |
 
 Iceberg in S3 holds the raw input and the final output. Databricks does the transformations
 inside its own storage (serverless jobs, no access to S3 needed); Airflow moves the day in
@@ -25,6 +27,7 @@ Setup: `setup/SETUP_GUIDE_WF2.md`.
 from datetime import timedelta
 
 import pendulum
+from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator, SQLValueCheckOperator
 from airflow.providers.databricks.operators.databricks import DatabricksRunNowOperator
 from airflow.sdk import chain, dag, task
 
@@ -198,7 +201,7 @@ def transactions_oracle_to_snowflake():
         print(f"Uploaded the day to Databricks: {path}")
 
     @task
-    def sf_load(ti) -> None:
+    def sf_stage(ti) -> None:
         import io
 
         import pyarrow.parquet as pq
@@ -220,55 +223,51 @@ def transactions_oracle_to_snowflake():
             curated.delete(delete_filter=day)
         print(f"Stored {data.num_rows} rows in {ICEBERG_CURATED_TABLE}")
 
-        # 2. Load the same rows into Snowflake.
+        # 2. Bulk-load the same rows into Snowflake staging (emptied first). sf_load swaps them in.
         df = data.to_pandas()
         df.columns = df.columns.str.upper()
         df = df[SNOWFLAKE_COLUMNS]
 
-        # Bulk-load into staging (emptied first), then swap the day into the target
-        # in one transaction: DELETE the day, INSERT it from staging.
-        snowflake = SnowflakeHook(snowflake_conn_id=SNOWFLAKE_CONN_ID)
         database, schema, table = SNOWFLAKE_STAGING_TABLE.split(".")
-        with snowflake.get_conn() as conn:
+        with SnowflakeHook(snowflake_conn_id=SNOWFLAKE_CONN_ID).get_conn() as conn:
             write_pandas(
                 conn, df, table_name=table, database=database, schema=schema,
                 quote_identifiers=False, overwrite=True, use_logical_type=True,
             )  # fmt: skip
-        snowflake.run(
-            [
-                f"DELETE FROM {SNOWFLAKE_TARGET_TABLE} WHERE BOOKING_DATE = %(booking_date)s",
-                f"INSERT INTO {SNOWFLAKE_TARGET_TABLE} ({', '.join(SNOWFLAKE_COLUMNS)}, _LOADED_AT) "
-                f"SELECT {', '.join(SNOWFLAKE_COLUMNS)}, CURRENT_TIMESTAMP() FROM {SNOWFLAKE_STAGING_TABLE}",
-            ],
-            parameters={"booking_date": booking_date},
-            autocommit=False,
-        )
-        print(f"Loaded {len(df)} rows for {booking_date} into {SNOWFLAKE_TARGET_TABLE}")
+        print(f"Staged {len(df)} rows for {booking_date} in {SNOWFLAKE_STAGING_TABLE}")
 
-    @task
-    def recon_counts(ti) -> None:
-        from airflow.providers.oracle.hooks.oracle import OracleHook
-        from airflow.providers.snowflake.hooks.snowflake import SnowflakeHook
+    # Swap the day into the target in one transaction: DELETE the day, INSERT it from staging.
+    sf_load = SQLExecuteQueryOperator(
+        task_id="sf_load",
+        conn_id=SNOWFLAKE_CONN_ID,
+        sql=[
+            f"DELETE FROM {SNOWFLAKE_TARGET_TABLE} WHERE BOOKING_DATE = %(booking_date)s",
+            f"INSERT INTO {SNOWFLAKE_TARGET_TABLE} ({', '.join(SNOWFLAKE_COLUMNS)}, _LOADED_AT) "
+            f"SELECT {', '.join(SNOWFLAKE_COLUMNS)}, CURRENT_TIMESTAMP() FROM {SNOWFLAKE_STAGING_TABLE}",
+        ],
+        parameters={"booking_date": BOOKING_DATE},
+        autocommit=False,
+    )
 
-        booking_date = ti.xcom_pull(task_ids="ora_extract")["booking_date"]
+    # Reconciliation in two steps. Snowflake is deduplicated, so compare it with Oracle's
+    # DISTINCT transactions. ora_count returns [(total_rows, distinct_txns)];
+    # total - distinct = double-recorded rows.
+    ora_count = SQLExecuteQueryOperator(
+        task_id="ora_count",
+        conn_id=ORACLE_CONN_ID,
+        sql=f"SELECT COUNT(*), COUNT(DISTINCT TXN_REF) FROM {ORACLE_TABLE} "
+        "WHERE BOOKING_DATE = TO_DATE(:booking_date, 'YYYY-MM-DD')",
+        parameters={"booking_date": BOOKING_DATE},
+    )
 
-        # Snowflake is deduplicated, so compare it with Oracle's DISTINCT transactions.
-        oracle_rows, oracle_distinct = OracleHook(oracle_conn_id=ORACLE_CONN_ID).get_first(
-            f"SELECT COUNT(*), COUNT(DISTINCT TXN_REF) FROM {ORACLE_TABLE} "
-            "WHERE BOOKING_DATE = TO_DATE(:booking_date, 'YYYY-MM-DD')",
-            parameters={"booking_date": booking_date},
-        )
-        snowflake_rows = SnowflakeHook(snowflake_conn_id=SNOWFLAKE_CONN_ID).get_first(
-            f"SELECT COUNT(*) FROM {SNOWFLAKE_TARGET_TABLE} WHERE BOOKING_DATE = %(booking_date)s",
-            parameters={"booking_date": booking_date},
-        )[0]
-
-        print(
-            f"{booking_date}: Oracle {oracle_rows} rows / {oracle_distinct} distinct transactions "
-            f"({oracle_rows - oracle_distinct} double-recorded), Snowflake {snowflake_rows} rows"
-        )
-        if snowflake_rows != oracle_distinct:
-            raise ValueError(f"Mismatch for {booking_date}: Oracle {oracle_distinct}, Snowflake {snowflake_rows}")
+    # Fails the run if Snowflake's count for the day != Oracle's distinct count.
+    # SQLValueCheckOperator doesn't template `parameters`, so the date is rendered into the SQL.
+    recon_counts = SQLValueCheckOperator(
+        task_id="recon_counts",
+        conn_id=SNOWFLAKE_CONN_ID,
+        sql=f"SELECT COUNT(*) FROM {SNOWFLAKE_TARGET_TABLE} WHERE BOOKING_DATE = '{BOOKING_DATE}'",
+        pass_value="{{ ti.xcom_pull(task_ids='ora_count')[0][1] }}",
+    )
 
     # Fixed order: dedupe first, mask PII before anything else, convert to GBP before the 10k flag.
     extracted = ora_extract()
@@ -280,8 +279,10 @@ def transactions_oracle_to_snowflake():
         databricks_step("t3_fx_to_gbp"),
         databricks_step("t4_enrich_customer"),
         databricks_step("t5_flag_large_txn"),
-        sf_load(),
-        recon_counts(),
+        sf_stage(),
+        sf_load,
+        ora_count,
+        recon_counts,
     )
 
 
