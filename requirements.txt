@@ -11,3 +11,6 @@ apache-airflow-providers-databricks    # DatabricksRunNowOperator (t1..t5)
 # --- Iceberg + data movement ---
 pyiceberg[glue,pyarrow]>=0.10           # 0.10+: older versions fail writing decimal(18,8). write/read the landing.accounts Iceberg table via the AWS Glue catalog
 snowflake-connector-python[pandas]     # write_pandas() bulk-loads the staging table
+
+# --- Workflow 3 benchmark (Airflow-native path) ---
+polars                                 # dataframe engine for the native benchmark path
