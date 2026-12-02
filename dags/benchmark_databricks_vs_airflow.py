@@ -98,6 +98,7 @@ def databricks_file_exists(path: str) -> bool:
     resp = requests.head(f"{host.rstrip('/')}/api/2.0/fs/files{path}", headers=headers, timeout=30)
     if resp.status_code == 404:
         return False
+
     resp.raise_for_status()
     return True
 
