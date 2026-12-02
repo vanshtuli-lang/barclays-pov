@@ -5,7 +5,7 @@ Reuses workflow 1/2's connections (`aws_default`, `databricks_default`), bucket,
 
 ## 1. Seed the data (AWS Athena)
 Run `setup/aws/03_athena_seed_benchmark_tables.sql` in Athena (engine v3), one statement at a time.
-Creates `landing.bench_txn_100k`, `bench_txn_500k`, `bench_txn_1m` (Iceberg, ~1% duplicate rows).
+Creates `landing.bench_txn_100k`, `bench_txn_500k`, `bench_txn_1m`, `bench_txn_5m` (Iceberg, ~1% duplicate rows).
 Columns: `txn_id`, `account_id`, `txn_date`, `amount`.
 
 ## 2. Databricks
@@ -17,7 +17,7 @@ The volume `workspace.barclays_pov.handoff` already exists from WF2; the DAG wri
 
 ## 3. Deploy & run
 `requirements.txt` gained `polars`, so the deploy is a full image build.
-Trigger `benchmark_databricks_vs_airflow` with **Trigger w/ config**: choose `dataset` (100k / 500k / 1m).
+Trigger `benchmark_databricks_vs_airflow` with **Trigger w/ config**: choose `dataset` (100k / 500k / 1m / 5m).
 Run it 3× per dataset for the benchmark.
 
 Example `compare` log:
@@ -26,10 +26,10 @@ Benchmark: dataset=1m  outputs identical: True
                           databricks  airflow_native
 rows_in                      1000000         1000000
 rows_out                      ...             ...
-seconds                       ...             ...   <- compute time (read + 4 steps)
-wall_seconds                  ...             ...   <- Databricks includes serverless startup
+cold_seconds                  ...             ...   <- first run on fresh compute (real-world)
+seconds                       ...             ...   <- warmed-up run (the work itself)
 rows_per_sec                  ...             ...
-est_cost_usd                  ...             ...   <- wall_seconds x the $/hour params (placeholders)
+est_cost_usd                  ...             ...   <- cold_seconds x the $/hour params (placeholders)
 ```
 
 ## Notes

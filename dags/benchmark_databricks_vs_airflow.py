@@ -1,7 +1,7 @@
 """
 ### Workflow 3: Benchmark, Databricks vs Airflow native compute
 
-Run on demand. Pick the dataset when triggering (`100k`, `500k`, `1m`, Iceberg tables `landing.bench_txn_<dataset>`).
+Run on demand. Pick the dataset when triggering (`100k`, `500k`, `1m`, `5m`, Iceberg tables `landing.bench_txn_<dataset>`).
 
 The same 4 steps run on two engines **in parallel**:
 1. Remove duplicates (on `txn_id`)
@@ -44,7 +44,7 @@ HANDOFF = "/Volumes/workspace/barclays_pov/handoff/benchmark"
 SEGMENTS = ["RETAIL", "PREMIER", "BUSINESS", "PRIVATE"]
 
 # Rows printed in the side-by-side table at the end of the run.
-REPORT_KEYS = ["rows_in", "rows_out", "txns_after_dedupe", "total_gbp", "cold_seconds", "seconds", "wall_seconds",
+REPORT_KEYS = ["rows_in", "rows_out", "txns_after_dedupe", "total_gbp", "cold_seconds", "seconds",
                "rows_per_sec", "est_cost_usd"]  # fmt: skip
 
 
@@ -109,7 +109,7 @@ def databricks_file_exists(path: str) -> bool:
     catchup=False,
     default_args={"retries": 2},
     params={
-        "dataset": Param("100k", enum=["100k", "500k", "1m"], description="Which Iceberg table to benchmark"),
+        "dataset": Param("100k", enum=["100k", "500k", "1m", "5m"], description="Which Iceberg table to benchmark"),
         "dbx_usd_per_hour": Param(1.0, type="number", description="Placeholder: Databricks serverless $/hour"),
         "worker_usd_per_hour": Param(0.2, type="number", description="Placeholder: Astro worker $/hour"),
     },
@@ -209,17 +209,13 @@ def benchmark_databricks_vs_airflow():
     # ---------- Both paths meet here ----------
 
     @task
-    def compare(native: dict, run_tag: str, params, ti) -> dict:
+    def compare(native: dict, run_tag: str, params) -> dict:
         """Check both engines produced the same answer, then put time and cost side by side."""
         dbx = json.loads(databricks_file(f"{HANDOFF}/result_{run_tag}.json"))
 
-        # Two clocks per engine:
-        #   seconds      = time spent on the 4 steps only (measured inside each engine)
-        #   wall_seconds = time you actually wait and pay for. For Databricks that's the whole
-        #                  job run, including serverless startup. For Polars there's no startup.
-        run = DatabricksHook(databricks_conn_id=DATABRICKS_CONN_ID).get_run(ti.xcom_pull(task_ids="dbx_run", key="run_id"))
-        dbx["wall_seconds"] = round((run["end_time"] - run["start_time"]) / 1000, 2)
-        native["wall_seconds"] = native["seconds"]
+        # Two clocks per engine, both measured inside the engine around the 4 steps:
+        #   cold_seconds = first run on fresh compute (what a real once-a-day job pays)
+        #   seconds      = second, warmed-up run (the work itself)
         native["cold_seconds"] = native["seconds"]  # Polars runs once; there is nothing to warm up
 
         # Row counts must match exactly. The GBP total gets a £1 tolerance because Spark and
@@ -230,11 +226,11 @@ def benchmark_databricks_vs_airflow():
             and abs(dbx["total_gbp"] - native["total_gbp"]) < 1.0
         )
 
-        # Throughput uses compute time; cost uses wall time, because that's what gets billed.
+        # Throughput uses the warm time; cost uses the cold time, because a real run is always cold.
         rates = {"databricks": params["dbx_usd_per_hour"], "airflow_native": params["worker_usd_per_hour"]}
         for r in (dbx, native):
             r["rows_per_sec"] = round(r["rows_in"] / r["seconds"]) if r["seconds"] else None
-            r["est_cost_usd"] = round(r["wall_seconds"] / 3600 * rates[r["engine"]], 4)
+            r["est_cost_usd"] = round(r["cold_seconds"] / 3600 * rates[r["engine"]], 4)
 
         lines = [
             f"Benchmark: dataset={params['dataset']}  outputs identical: {identical}",
@@ -247,7 +243,7 @@ def benchmark_databricks_vs_airflow():
 
     result = compare(native, run_tag)
 
-    # compare reads dbx_run's run_id from XCom, but there's no data edge between them, so wire it explicitly.
+    # compare reads the result file dbx_run's notebook writes, but there's no data edge between them, so wire it explicitly.
     dbx_run >> result
 
 
