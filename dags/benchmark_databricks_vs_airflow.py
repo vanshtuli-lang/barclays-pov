@@ -44,7 +44,7 @@ HANDOFF = "/Volumes/workspace/barclays_pov/handoff/benchmark"
 SEGMENTS = ["RETAIL", "PREMIER", "BUSINESS", "PRIVATE"]
 
 # Rows printed in the side-by-side table at the end of the run.
-REPORT_KEYS = ["rows_in", "rows_out", "txns_after_dedupe", "total_gbp", "seconds", "wall_seconds",
+REPORT_KEYS = ["rows_in", "rows_out", "txns_after_dedupe", "total_gbp", "cold_seconds", "seconds", "wall_seconds",
                "rows_per_sec", "est_cost_usd"]  # fmt: skip
 
 
@@ -90,6 +90,18 @@ def databricks_file(path: str, data: bytes | None = None) -> bytes | None:
     return None
 
 
+def databricks_file_exists(path: str) -> bool:
+    """True if the file is already in the Databricks volume (Files API HEAD request)."""
+    conn = DatabricksHook(databricks_conn_id=DATABRICKS_CONN_ID).databricks_conn
+    host = conn.host if conn.host.startswith("http") else f"https://{conn.host}"
+    headers = {"Authorization": f"Bearer {conn.password or conn.extra_dejson.get('token')}"}
+    resp = requests.head(f"{host.rstrip('/')}/api/2.0/fs/files{path}", headers=headers, timeout=30)
+    if resp.status_code == 404:
+        return False
+    resp.raise_for_status()
+    return True
+
+
 @dag(
     schedule=None,
     start_date=pendulum.datetime(2026, 11, 1, tz="Europe/London"),
@@ -116,9 +128,17 @@ def benchmark_databricks_vs_airflow():
         so it isn't counted in either engine's time.
         """
         dataset = params["dataset"]
-        buffer = io.BytesIO()
-        pq.write_table(read_iceberg(dataset), buffer)
-        databricks_file(f"{HANDOFF}/{dataset}.parquet", buffer.getvalue())
+        path = f"{HANDOFF}/{dataset}.parquet"
+
+        # The seed data never changes, so upload each dataset only once.
+        # Delete the file from the volume after a re-seed to force a fresh upload.
+        if databricks_file_exists(path):
+            print(f"{path} already in the volume, skipping upload")
+        else:
+            buffer = io.BytesIO()
+            pq.write_table(read_iceberg(dataset), buffer)
+            databricks_file(path, buffer.getvalue())
+            print(f"Uploaded {path}")
 
         # Unique per run so two triggers on the same dataset don't read each other's results.
         return f"{dataset}_{int(time.time())}"
@@ -133,6 +153,7 @@ def benchmark_databricks_vs_airflow():
         job_name="wf3_benchmark",
         job_parameters={"dataset": "{{ params.dataset }}", "run_tag": run_tag},
         deferrable=True,
+        polling_period_seconds=2,  # default is 30s, which can add up to 30s to the task after the job finishes
     )
 
     # ---------- Path B: Airflow native (Polars on the worker) ----------
@@ -198,6 +219,7 @@ def benchmark_databricks_vs_airflow():
         run = DatabricksHook(databricks_conn_id=DATABRICKS_CONN_ID).get_run(ti.xcom_pull(task_ids="dbx_run", key="run_id"))
         dbx["wall_seconds"] = round((run["end_time"] - run["start_time"]) / 1000, 2)
         native["wall_seconds"] = native["seconds"]
+        native["cold_seconds"] = native["seconds"]  # Polars runs once; there is nothing to warm up
 
         # Row counts must match exactly. The GBP total gets a £1 tolerance because Spark and
         # Polars add up floats in a different order, which moves the last few pennies.
