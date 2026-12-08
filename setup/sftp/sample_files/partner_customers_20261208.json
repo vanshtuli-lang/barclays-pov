@@ -1,0 +1,62 @@
+[
+  {
+    "account_id": 100,
+    "customer_segment": "RETAIL",
+    "home_branch": "BR001"
+  },
+  {
+    "account_id": 101,
+    "customer_segment": "PREMIER",
+    "home_branch": "BR002"
+  },
+  {
+    "account_id": 102,
+    "customer_segment": "BUSINESS",
+    "home_branch": "BR003"
+  },
+  {
+    "account_id": 103,
+    "customer_segment": "PRIVATE",
+    "home_branch": "BR004"
+  },
+  {
+    "account_id": 104,
+    "customer_segment": "RETAIL",
+    "home_branch": "BR005"
+  },
+  {
+    "account_id": 105,
+    "customer_segment": "PREMIER",
+    "home_branch": "BR006"
+  },
+  {
+    "account_id": 106,
+    "customer_segment": "BUSINESS",
+    "home_branch": "BR007"
+  },
+  {
+    "account_id": 107,
+    "customer_segment": "PRIVATE",
+    "home_branch": "BR008"
+  },
+  {
+    "account_id": 108,
+    "customer_segment": "RETAIL",
+    "home_branch": "BR009"
+  },
+  {
+    "account_id": 109,
+    "customer_segment": "PREMIER",
+    "home_branch": "BR010"
+  },
+  {
+    "account_id": 110,
+    "customer_segment": "BUSINESS",
+    "home_branch": "BR011"
+  },
+  {
+    "account_id": 111,
+    "customer_segment": "PRIVATE",
+    "home_branch": "BR012"
+  }
+]
