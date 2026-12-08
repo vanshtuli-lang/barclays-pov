@@ -14,6 +14,3 @@ snowflake-connector-python[pandas]     # write_pandas() bulk-loads the staging t
 
 # --- Workflow 3 benchmark (Airflow-native path) ---
 polars                                 # dataframe engine for the native benchmark path
-
-# --- Workflow 6: SFTP file formats ---
-apache-airflow-providers-sftp          # SFTPSensor / SFTPHook
