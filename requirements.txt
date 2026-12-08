@@ -3,7 +3,7 @@
 # --- Providers used by the oracle_accounts_incremental pipeline ---
 apache-airflow-providers-oracle        # OracleHook (python-oracledb "thin" mode, no Instant Client needed)
 apache-airflow-providers-snowflake     # SnowflakeHook / SQLExecuteQueryOperator against Snowflake
-apache-airflow-providers-amazon        # AwsBaseHook -> temporary credentials for Glue + S3
+apache-airflow-providers-amazon[aiobotocore]  # AwsBaseHook -> temporary credentials for Glue + S3; [aiobotocore] = async S3 client for deferrable sensors in the triggerer
 
 # --- Providers added for transactions_oracle_to_snowflake ---
 apache-airflow-providers-databricks    # DatabricksRunNowOperator (t1..t5)
