@@ -17,3 +17,6 @@ polars                                 # dataframe engine for the native benchma
 
 # --- Workflow 6 (SFTP any file format) ---
 apache-airflow-providers-sftp          # SFTPSensor / SFTPHook
+
+# --- Workflow 4 (data quality benchmark, dbt vs Airflow native) ---
+astronomer-cosmos>=1.16                # runs dbt tests as Airflow tasks (dbt itself is installed by the Dockerfile)
