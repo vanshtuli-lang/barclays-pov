@@ -1,0 +1,44 @@
+# The tables dbt tests. Both live in the schema of the Snowflake connection (SANDBOX.VANSHTULI).
+# Each test has a tag = the benchmark step it belongs to; the DAG runs one step per task
+# with `dbt test --select tag:<step>`.
+
+version: 2
+
+sources:
+  - name: bench
+    schema: "{{ target.schema }}"
+    tables:
+      - name: dq_accounts          # 10,000 real accounts
+
+      - name: dq_txn               # transactions, with 100 known errors
+        identifier: "dq_txn_{{ var('dataset') }}"   # e.g. DQ_TXN_1M, set by the DAG
+        columns:
+          - name: txn_id
+            data_tests:
+              # Step 2. Duplicate IDs: every txn_id appears once.
+              - unique:
+                  config: {tags: [duplicate_ids]}
+
+          # Step 1. Missing values: required fields are never null.
+          - name: account_id
+            data_tests:
+              - not_null:
+                  config: {tags: [missing_values]}
+              # Step 3. Orphan records: every transaction points at a real account.
+              - relationships:
+                  arguments:
+                    to: source('bench', 'dq_accounts')
+                    field: account_id
+                  config: {tags: [orphan_records]}
+          - name: txn_date
+            data_tests:
+              - not_null:
+                  config: {tags: [missing_values]}
+          - name: amount
+            data_tests:
+              - not_null:
+                  config: {tags: [missing_values]}
+          - name: currency
+            data_tests:
+              - not_null:
+                  config: {tags: [missing_values]}

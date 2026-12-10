@@ -1,0 +1,23 @@
+# Workflow 4: the dbt side of the data quality benchmark.
+# No models, only tests: dbt checks the Snowflake view DQ_TXN_<dataset> (100K..5M rows of DQ_TXN),
+# which was seeded with known errors (1 per check in every 4,000 rows). The job is to find them.
+#
+# Run by Cosmos from dags/dq_benchmark_dbt_vs_airflow.py. There is no profiles.yml:
+# Cosmos builds the Snowflake profile from the Airflow connection snowflake_default.
+
+name: dq_benchmark
+version: "1.0.0"
+config-version: 2
+profile: dq_benchmark
+
+model-paths: ["models"]
+test-paths: ["tests"]
+
+vars:
+  dataset: 100k   # the DAG passes the dataset picked at trigger time (--vars)
+
+data_tests:
+  # warn, not error: dbt reports how many rows failed instead of stopping, so all 4 checks
+  # always run and the DAG can count what was found. (In production you'd usually leave
+  # this on the default, error, so bad data stops the pipeline.)
+  +severity: warn
