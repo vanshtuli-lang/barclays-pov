@@ -54,10 +54,34 @@ CREDITS_PER_HOUR = 1  # X-Small warehouse. Small = 2, Medium = 4, Large = 8.
 # from the Airflow connection, so dbt has no credentials of its own.
 DBT_PROJECT = Path(__file__).parent / "dbt" / "dq_benchmark"
 DBT_EXECUTABLE = "/usr/local/airflow/dbt_venv/bin/dbt"
+
+
+class SnowflakeKeyPairProfile(SnowflakeEncryptedPrivateKeyPemProfileMapping):
+    """Cosmos' key-pair mapping, with the key passphrase made optional.
+
+    The passphrase comes from the connection's password field. If that is empty the key is
+    unencrypted, so dbt gets the private key alone (the same way SnowflakeHook logs in).
+    """
+
+    required_fields = [f for f in SnowflakeEncryptedPrivateKeyPemProfileMapping.required_fields
+                       if f != "private_key_passphrase"]
+
+    @property
+    def secret_fields(self):
+        return ["private_key", "private_key_passphrase"] if self.conn.password else ["private_key"]
+
+    @property
+    def profile(self):
+        profile = super().profile
+        if not self.conn.password:
+            profile.pop("private_key_passphrase", None)
+        return profile
+
+
 DBT_PROFILE = ProfileConfig(
     profile_name="dq_benchmark",
     target_name="bench",
-    profile_mapping=SnowflakeEncryptedPrivateKeyPemProfileMapping(
+    profile_mapping=SnowflakeKeyPairProfile(
         conn_id=SNOWFLAKE_CONN_ID,
         profile_args={"query_tag": DBT_TAG, "threads": 4},
     ),
